@@ -1,0 +1,454 @@
+import csv
+import datetime
+import sqlite3
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+DB_NAME = "parts.db"
+
+
+def now_str():
+  return datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def init_db():
+  conn = sqlite3.connect(DB_NAME)
+  cur = conn.cursor()
+  cur.execute("""
+        CREATE TABLE IF NOT EXISTS parts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            qty INTEGER NOT NULL DEFAULT 0,
+            location TEXT DEFAULT '',
+            notes TEXT DEFAULT ''
+        )
+    """)
+  cur.execute("""
+        CREATE TABLE IF NOT EXISTS history_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            part_id INTEGER,
+            part_name TEXT NOT NULL,
+            delta INTEGER NOT NULL,
+            qty_after INTEGER NOT NULL,
+            reason TEXT DEFAULT ''
+        )
+    """)
+  conn.commit()
+  conn.close()
+
+
+class PartsApp:
+
+  def __init__(self, root):
+    self.root = root
+    self.root.title("Учёт деталей — Мастерская")
+    self.root.geometry("1040x610")
+
+    self.categories = [
+        "Все",
+        "Резисторы",
+        "Транзисторы / MOSFET",
+        "Конденсаторы",
+        "Микросхемы / ШИМ",
+        "Оперативная память (ОЗУ)",
+        "Процессоры",
+        "Разъёмы / Прочее",
+    ]
+
+    self.build_ui()
+    self.load_data()
+
+  def build_ui(self):
+    top = tk.Frame(self.root, padx=10, pady=8)
+    top.pack(fill=tk.X)
+
+    tk.Label(top, text="Поиск:", font=("Segoe UI", 10, "bold")).pack(
+        side=tk.LEFT
+    )
+    self.search_var = tk.StringVar()
+    self.search_var.trace_add("write", lambda *args: self.load_data())
+    tk.Entry(
+        top, textvariable=self.search_var, width=34, font=("Segoe UI", 10)
+    ).pack(side=tk.LEFT, padx=(5, 14))
+
+    tk.Label(top, text="Категория:", font=("Segoe UI", 10)).pack(side=tk.LEFT)
+    self.cat_filter_var = tk.StringVar(value="Все")
+    cat_combo = ttk.Combobox(
+        top,
+        textvariable=self.cat_filter_var,
+        values=self.categories,
+        state="readonly",
+        width=24,
+    )
+    cat_combo.pack(side=tk.LEFT, padx=5)
+    cat_combo.bind("<<ComboboxSelected>>", lambda e: self.load_data())
+
+    self.zero_only_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(
+        top,
+        text="Только 0 шт",
+        variable=self.zero_only_var,
+        command=self.load_data,
+    ).pack(side=tk.LEFT, padx=(10, 0))
+
+    table_frame = tk.Frame(self.root, padx=10, pady=4)
+    table_frame.pack(fill=tk.BOTH, expand=True)
+
+    cols = ("id", "name", "category", "qty", "location", "notes")
+    self.tree = ttk.Treeview(table_frame, columns=cols, show="headings")
+
+    headings = {
+        "id": ("ID", 50, tk.CENTER),
+        "name": ("Название / Номинал", 240, tk.W),
+        "category": ("Категория", 175, tk.W),
+        "qty": ("Кол-во", 80, tk.CENTER),
+        "location": ("Где лежит", 160, tk.W),
+        "notes": ("Заметка / Параметры", 270, tk.W),
+    }
+    for col, (text, width, anchor) in headings.items():
+      self.tree.heading(col, text=text)
+      self.tree.column(col, width=width, anchor=anchor)
+
+    self.tree.tag_configure("zero", background="#fde2e1", foreground="#8b0000")
+    self.tree.tag_configure("low", background="#fff8db")
+
+    scrollbar = ttk.Scrollbar(
+        table_frame, orient=tk.VERTICAL, command=self.tree.yview
+    )
+    self.tree.configure(yscroll=scrollbar.set)
+    self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    btns = tk.Frame(self.root, padx=10, pady=8)
+    btns.pack(fill=tk.X)
+
+    tk.Button(
+        btns,
+        text="+1",
+        width=6,
+        bg="#d4edda",
+        command=lambda: self.change_qty(1),
+    ).pack(side=tk.LEFT, padx=3)
+    tk.Button(
+        btns,
+        text="-1",
+        width=6,
+        bg="#f8d7da",
+        command=lambda: self.change_qty(-1),
+    ).pack(side=tk.LEFT, padx=3)
+    tk.Button(
+        btns, text="Приход / Расход...", width=18, command=self.custom_delta
+    ).pack(side=tk.LEFT, padx=(6, 16))
+
+    tk.Button(
+        btns, text="+ Добавить", width=13, command=lambda: self.open_edit_window()
+    ).pack(side=tk.LEFT, padx=3)
+    tk.Button(
+        btns, text="Изменить", width=12, command=self.edit_selected
+    ).pack(side=tk.LEFT, padx=3)
+    tk.Button(
+        btns, text="История", width=11, command=self.open_history
+    ).pack(side=tk.LEFT, padx=3)
+    tk.Button(
+        btns, text="Экспорт CSV", width=13, command=self.export_csv
+    ).pack(side=tk.LEFT, padx=3)
+
+    tk.Button(
+        btns, text="Удалить", width=11, command=self.delete_selected
+    ).pack(side=tk.RIGHT, padx=3)
+
+    self.status_label = tk.Label(
+        self.root, text="", anchor=tk.W, padx=12, fg="#444"
+    )
+    self.status_label.pack(fill=tk.X, pady=(0, 6))
+
+  def load_data(self):
+    for row in self.tree.get_children():
+      self.tree.delete(row)
+
+    query = self.search_var.get().strip().lower()
+    cat = self.cat_filter_var.get()
+    zero_only = self.zero_only_var.get()
+
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+
+    sql = "SELECT id, name, category, qty, location, notes FROM parts WHERE 1=1"
+    params = []
+
+    if cat != "Все":
+      sql += " AND category = ?"
+      params.append(cat)
+
+    if zero_only:
+      sql += " AND qty = 0"
+
+    if query:
+      sql += (
+          " AND (LOWER(name) LIKE ? OR LOWER(location) LIKE ? OR LOWER(notes)"
+          " LIKE ?)"
+      )
+      like = f"%{query}%"
+      params.extend([like, like, like])
+
+    sql += " ORDER BY name ASC"
+    cur.execute(sql, params)
+    rows = cur.fetchall()
+    conn.close()
+
+    total_qty = 0
+    zero_count = 0
+    for r in rows:
+      qty = r[3]
+      total_qty += qty
+      if qty == 0:
+        tag = ("zero",)
+        zero_count += 1
+      elif qty <= 2:
+        tag = ("low",)
+      else:
+        tag = ()
+      self.tree.insert("", tk.END, values=r, tags=tag)
+
+    self.status_label.config(
+        text=(
+            f"Позиций: {len(rows)} | Всего штук: {total_qty} | Закончилось (0"
+            f" шт): {zero_count}"
+        )
+    )
+
+  def get_selected_row(self):
+    sel = self.tree.selection()
+    if not sel:
+      messagebox.showwarning("Внимание", "Сначала выбери деталь в таблице.")
+      return None
+    return self.tree.item(sel[0])["values"]
+
+  def log_change(self, part_id, part_name, delta, qty_after, reason=""):
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        """
+            INSERT INTO history_log (ts, part_id, part_name, delta, qty_after, reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (now_str(), part_id, part_name, delta, qty_after, reason),
+    )
+    conn.commit()
+    conn.close()
+
+  def change_qty(self, delta, reason=""):
+    row = self.get_selected_row()
+    if not row:
+      return
+    part_id, name, _, current_qty, _, _ = row
+    current_qty = int(current_qty)
+    new_qty = max(0, current_qty + delta)
+    actual_delta = new_qty - current_qty
+
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute("UPDATE parts SET qty = ? WHERE id = ?", (new_qty, part_id))
+    conn.commit()
+    conn.close()
+
+    self.log_change(part_id, name, actual_delta, new_qty, reason)
+    self.load_data()
+
+  def custom_delta(self):
+    row = self.get_selected_row()
+    if not row:
+      return
+    name = row[1]
+    delta = simpledialog.askinteger(
+        "Приход / Расход",
+        f"Деталь: {name}\nВведи число (например +20 или -3):",
+        parent=self.root,
+    )
+    if delta is None or delta == 0:
+      return
+    reason = (
+        simpledialog.askstring(
+            "Причина / ремонт",
+            "Комментарий (необязательно, напр. 'БП монитора'):",
+            parent=self.root,
+        )
+        or ""
+    )
+    self.change_qty(delta, reason.strip())
+
+  def delete_selected(self):
+    row = self.get_selected_row()
+    if not row:
+      return
+    part_id, name = row[0], row[1]
+    if messagebox.askyesno("Удаление", f"Удалить '{name}' из базы?"):
+      conn = sqlite3.connect(DB_NAME)
+      cur = conn.cursor()
+      cur.execute("DELETE FROM parts WHERE id = ?", (part_id,))
+      conn.commit()
+      conn.close()
+      self.log_change(part_id, name, 0, 0, "удалено из базы")
+      self.load_data()
+
+  def edit_selected(self):
+    row = self.get_selected_row()
+    if not row:
+      return
+    self.open_edit_window(row)
+
+  def open_edit_window(self, data=None):
+    win = tk.Toplevel(self.root)
+    win.title("Редактировать деталь" if data else "Новая деталь")
+    win.geometry("440x300")
+    win.grab_set()
+
+    fields = [
+        ("Название / Номинал:", data[1] if data else ""),
+        ("Категория:", data[2] if data else self.categories[1]),
+        ("Количество:", str(data[3]) if data else "1"),
+        ("Где лежит (ящик):", data[4] if data else ""),
+        ("Заметка:", data[5] if data else ""),
+    ]
+    vars_list = []
+    for idx, (label, val) in enumerate(fields):
+      tk.Label(win, text=label).grid(
+          row=idx, column=0, sticky=tk.W, padx=10, pady=8
+      )
+      v = tk.StringVar(value=val)
+      if idx == 1:
+        widget = ttk.Combobox(
+            win,
+            textvariable=v,
+            values=self.categories[1:],
+            state="readonly",
+            width=31,
+        )
+      else:
+        widget = tk.Entry(win, textvariable=v, width=34)
+      widget.grid(row=idx, column=1, padx=10, pady=8)
+      vars_list.append(v)
+
+    def save():
+      name = vars_list[0].get().strip()
+      if not name:
+        messagebox.showerror("Ошибка", "Укажи название или номинал.")
+        return
+      try:
+        qty = int(vars_list[2].get().strip())
+        if qty < 0:
+          raise ValueError
+      except ValueError:
+        messagebox.showerror("Ошибка", "Количество должно быть целым >= 0.")
+        return
+
+      cat = vars_list[1].get()
+      loc = vars_list[3].get().strip()
+      notes = vars_list[4].get().strip()
+
+      conn = sqlite3.connect(DB_NAME)
+      cur = conn.cursor()
+      if data:
+        old_qty = int(data[3])
+        part_id = data[0]
+        cur.execute(
+            """
+                    UPDATE parts SET name=?, category=?, qty=?, location=?, notes=?
+                    WHERE id=?
+                """,
+            (name, cat, qty, loc, notes, part_id),
+        )
+        conn.commit()
+        conn.close()
+        if qty != old_qty:
+          self.log_change(
+              part_id, name, qty - old_qty, qty, "правка карточки"
+          )
+      else:
+        cur.execute(
+            """
+                    INSERT INTO parts (name, category, qty, location, notes)
+                    VALUES (?, ?, ?, ?, ?)
+                """,
+            (name, cat, qty, loc, notes),
+        )
+        part_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+        self.log_change(part_id, name, qty, qty, "новое поступление")
+
+      win.destroy()
+      self.load_data()
+
+    tk.Button(win, text="Сохранить", width=18, bg="#d4edda", command=save).grid(
+        row=5, column=0, columnspan=2, pady=16
+    )
+
+  def open_history(self):
+    win = tk.Toplevel(self.root)
+    win.title("История прихода и списаний")
+    win.geometry("780x420")
+
+    cols = ("ts", "part_name", "delta", "qty_after", "reason")
+    tree = ttk.Treeview(win, columns=cols, show="headings")
+    tree.heading("ts", text="Дата и время")
+    tree.heading("part_name", text="Деталь")
+    tree.heading("delta", text="Изменение")
+    tree.heading("qty_after", text="Остаток")
+    tree.heading("reason", text="Комментарий")
+
+    tree.column("ts", width=135)
+    tree.column("part_name", width=220)
+    tree.column("delta", width=90, anchor=tk.CENTER)
+    tree.column("qty_after", width=80, anchor=tk.CENTER)
+    tree.column("reason", width=310)
+
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT ts, part_name, delta, qty_after, reason FROM history_log ORDER"
+        " BY id DESC LIMIT 300"
+    )
+    for r in cur.fetchall():
+      d = r[2]
+      d_str = f"+{d}" if d > 0 else str(d)
+      tree.insert("", tk.END, values=(r[0], r[1], d_str, r[3], r[4]))
+    conn.close()
+
+    tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+  def export_csv(self):
+    path = filedialog.asksaveasfilename(
+        defaultextension=".csv",
+        initialfile="parts_backup.csv",
+        filetypes=[("CSV files", "*.csv")],
+    )
+    if not path:
+      return
+
+    conn = sqlite3.connect(DB_NAME)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT id, name, category, qty, location, notes FROM parts ORDER BY"
+        " category, name"
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+      writer = csv.writer(f, delimiter=";")
+      writer.writerow(
+          ["ID", "Название", "Категория", "Количество", "Место", "Заметка"]
+      )
+      writer.writerows(rows)
+
+    messagebox.showinfo("Готово", f"Экспортировано позиций: {len(rows)}")
+
+
+if __name__ == "__main__":
+  init_db()
+  root = tk.Tk()
+  app = PartsApp(root)
+  root.mainloop()
